@@ -220,66 +220,119 @@ H.describe("grep provider", function()
 end)
 
 H.describe("lsp provider", function()
-  -- The provider currently calls the (0.9 era) client.request API with a dot
-  -- instead of the method-style Client:request() API, so nothing is ever fed
-  -- on Neovim >= 0.11. This test pins down the intended behaviour so the
-  -- rewrite has something to aim at.
-  local function make_client(cwd)
+  -- The provider must use the buffer-aware, method-style neovim lsp api and
+  -- fan the results of all clients into a single list.
+  local function stub_lsp(results, clients)
+    local calls = {}
+    local cancelled = 0
+    H.stub(vim.lsp, "get_clients", function()
+      return clients or { { id = 1, name = "fake" } }
+    end)
+    H.stub(vim.lsp, "buf_request_all", function(bufnr, method, params, callback)
+      calls[#calls + 1] = { bufnr = bufnr, method = method, params = params }
+      -- the real callback is asynchronous
+      vim.schedule(function()
+        callback(results)
+      end)
+      return function()
+        cancelled = cancelled + 1
+      end
+    end)
+    return calls, function()
+      return cancelled
+    end
+  end
+
+  local function symbol(name, path, line, character, cwd)
     return {
-      id = 1,
-      name = "fake-client",
-      request = function(self, method, params, handler, bufnr)
-        if type(self) ~= "table" then
-          -- provider used `client.request(...)` instead of `client:request(...)`
-          return true, 1
-        end
-        handler(nil, {
-          {
-            name = "sym",
-            location = {
-              uri = "file://" .. cwd .. "/lua/foo.lua",
-              range = { start = { line = 5, character = 2 } },
-            },
-          },
-        }, { method = method, params = params, bufnr = bufnr }, {})
-        return true, 7
-      end,
-      cancel_request = function(self, id) end,
+      name = name,
+      location = {
+        uri = vim.uri_from_fname(cwd .. "/" .. path),
+        range = { start = { line = line, character = character } },
+      },
     }
   end
 
-  H.xit("feeds one formatted line per symbol across all clients", function()
+  local function run_lsp_provider(query)
     local sylph = H.sylph()
+    sylph:init("lsp", "rust")
+    local window = sylph.window
+    vim.api.nvim_buf_set_lines(window.inp, 0, 1, false, { query })
+    H.wait(function()
+      return window.stored_lines ~= nil
+    end, 3000, "lsp results")
+    return window
+  end
+
+  H.it("feeds one formatted line per symbol from every client", function()
     local cwd = vim.fn.getcwd()
-    H.stub(vim.lsp, "get_active_clients", function()
-      return { make_client(cwd) }
+    local calls, cancelled = stub_lsp({
+      [1] = { result = { symbol("sym", "lua/foo.lua", 5, 2, cwd) } },
+      [2] = { result = { symbol("other", "lua/bar.lua", 0, 0, cwd) } },
+    })
+
+    local window = run_lsp_provider("sym")
+
+    H.eq(1, #calls)
+    H.eq("workspace/symbol", calls[1].method)
+    H.eq({ query = "sym" }, calls[1].params)
+    H.eq(window.launched_from, calls[1].bufnr, "requests use the buffer sylph was launched from")
+
+    local locations = {}
+    for _, l in ipairs(window.stored_lines) do
+      locations[l.line] = l.location
+    end
+    H.eq({ path = "lua/foo.lua", col = 3, row = 6 }, locations["lua/foo.lua:6:3: sym"])
+    H.eq({ path = "lua/bar.lua", col = 1, row = 1 }, locations["lua/bar.lua:1:1: other"])
+
+    -- the cancel function returned by buf_request_all is used to stop the
+    -- provider when the window closes
+    H.eq("function", type(window.provider_stop))
+    H.eq(0, cancelled())
+    window.provider_stop()
+    H.eq(1, cancelled())
+  end)
+
+  H.it("reports per-client errors but keeps the other results", function()
+    local sylph = H.sylph()
+    local errors = {}
+    H.stub(sylph, "print_err", function(fmt, ...)
+      errors[#errors + 1] = select("#", ...) > 0 and string.format(fmt, ...) or fmt
+    end)
+    local cwd = vim.fn.getcwd()
+    stub_lsp({
+      [1] = { err = "client exploded" },
+      [2] = { result = { symbol("ok", "x.lua", 0, 0, cwd) } },
+    })
+
+    local window = run_lsp_provider("q")
+
+    H.eq(1, #window.stored_lines)
+    H.eq("x.lua:1:1: ok", window.stored_lines[1].line)
+    H.ok(#errors == 1, "one lsp error was reported")
+    H.matches(errors[1], "client exploded")
+  end)
+
+  H.it("reports and returns a no-op when no clients are running", function()
+    local sylph = H.sylph()
+    local errors = {}
+    H.stub(sylph, "print_err", function(fmt, ...)
+      errors[#errors + 1] = select("#", ...) > 0 and string.format(fmt, ...) or fmt
+    end)
+    H.stub(vim.lsp, "get_clients", function()
+      return {}
+    end)
+    H.stub(vim.lsp, "buf_request_all", function()
+      error("buf_request_all must not be called without clients")
     end)
 
-    local fed
-    local name = "lsp-test-filter"
-    sylph:register_filter(name, {
-      handler = function(window, query, callback)
-        return {
-          feed = function(_, lines)
-            fed = fed or {}
-            for _, l in ipairs(lines) do
-              fed[#fed + 1] = l
-            end
-          end,
-          done = function() end,
-          exit = function() end,
-        }
-      end,
-    })
-    sylph:init("lsp", name)
-
-    vim.api.nvim_buf_set_lines(sylph.window.inp, 0, 1, false, { "sym" })
+    sylph:init("lsp", "rust")
+    vim.api.nvim_buf_set_lines(sylph.window.inp, 0, 1, false, { "q" })
     H.wait(function()
-      return fed ~= nil
-    end, 500, "lsp results to be fed")
+      return #errors > 0
+    end, 2000, "error to be reported")
 
-    H.eq(1, #fed)
-    H.eq("lua/foo.lua:6:3: sym", fed[1].line)
-    H.eq({ path = "lua/foo.lua", row = 6, col = 3 }, fed[1].location)
+    H.matches(errors[1], "no running LSP clients")
+    H.eq("function", type(sylph.window.provider_stop), "close can still tear the provider down")
   end)
 end)

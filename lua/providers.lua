@@ -3,62 +3,53 @@
 -- The handler for each provider takes a window, query, matcher, and finished function.
 -- Call `matcher:feed(lines)` to incrementally provide lines to the filter/matcher.
 -- Call `matcher:done()` and `finished(lines)` when all lines have been collected.
+
+-- Formats a `workspace/symbol` result as "path:row:col: name", with the path
+-- made relative to the working directory when it is inside it.
+local function symbol_line(symbol, cwd)
+  local path = vim.uri_to_fname(symbol.location.uri)
+  if vim.startswith(path, cwd .. "/") then
+    path = path:sub(#cwd + 2)
+  end
+  local start = symbol.location.range.start
+  local col = start.character + 1
+  local row = start.line + 1
+  return {
+    line = string.format("%s:%d:%d: %s", path, row, col, symbol.name),
+    location = { path = path, col = col, row = row },
+  }
+end
+
 -- Provider for the built in neovim lsp server
 local function lsp_handle(window, query, matcher, finished)
-  local clients = vim.lsp.get_active_clients()
-  if #clients == 0 then
+  if #vim.lsp.get_clients() == 0 then
     sylph.print_err("There are currently no running LSP clients")
+    return function() end
   end
-  local num_requests = #clients
 
-  local lines = {} -- We accumulate lines because there are multiple clients
-  local function h(err, result, ctx, config)
-    local cwd = vim.fn.getcwd()
-    num_requests = num_requests - 1
-    if err then
-      sylph.print_err("LSP error: %s", err)
-    else
-      if result ~= nil then
-        for _, x in ipairs(result) do
-          local protocol, path = x.location.uri:gmatch("([a-z]+)://(.+)")()
-          if string.sub(path, 1, cwd:len()) == cwd then
-            path = string.sub(path, cwd:len() + 2)
-          end
-          local col = x.location.range.start.character + 1
-          local row = x.location.range.start.line + 1
-          lines[#lines + 1] = {
-            line = string.format("%s:%d:%d: %s", path, row, col, x.name),
-            location = {
-              path = path,
-              col = col,
-              row = row,
-            },
-          }
-        end
+  -- Use the buffer sylph was launched from, not the prompt buffer.
+  local bufnr = window.launched_from
+  if bufnr == nil or not vim.api.nvim_buf_is_valid(bufnr) then
+    bufnr = 0
+  end
+
+  local cancel = vim.lsp.buf_request_all(bufnr, "workspace/symbol", { query = query }, function(results)
+    local cwd = vim.uv.cwd() or vim.fn.getcwd()
+    local lines = {}
+    for _, res in pairs(results) do
+      if res.err then
+        sylph.print_err("LSP error: %s", res.err)
+      end
+      for _, symbol in ipairs(res.result or {}) do
+        lines[#lines + 1] = symbol_line(symbol, cwd)
       end
     end
-    if num_requests == 0 then
-      matcher:feed(lines)
-      matcher:done()
-      finished(lines)
-    end
-  end
+    matcher:feed(lines)
+    matcher:done()
+    finished(lines)
+  end)
 
-  local cancels = {}
-  for _, lsp in ipairs(clients) do
-    local status, id = lsp.request("workspace/symbol", { query = query }, h)
-    if not status then
-      sylph.print_err("LSP server %s has shut down", lsp.name)
-    end
-    cancels[#cancels + 1] = function()
-      lsp.cancel_request(id)
-    end
-  end
-  return function()
-    for _, f in ipairs(cancels) do
-      f()
-    end
-  end
+  return cancel or function() end
 end
 sylph:register_provider("lsp", { handler = lsp_handle, run_on_input = true })
 
