@@ -1,0 +1,205 @@
+local H = require("sylph_helpers")
+
+local function fake_matcher()
+  local m = { lines = {}, feeds = 0, dones = 0 }
+  function m:feed(lines)
+    m.feeds = m.feeds + 1
+    for _, l in ipairs(lines or {}) do
+      m.lines[#m.lines + 1] = l
+    end
+  end
+  function m:done()
+    m.dones = m.dones + 1
+  end
+  return m
+end
+
+local function identity(window, x)
+  return { line = x, location = { path = x } }
+end
+
+H.describe("process provider", function()
+  H.it("streams command output and finishes", function()
+    local sylph = H.sylph()
+    local handler = sylph:process("sh", { "-c", "printf 'alpha\\nbeta\\n'" }, identity)
+    local matcher = fake_matcher()
+    local finished
+    local cancel = handler({ launched_from_name = "" }, "", matcher, function(lines)
+      finished = lines
+    end)
+
+    H.wait(function()
+      return finished ~= nil
+    end, 3000, "provider to finish")
+
+    H.eq({ "alpha", "beta" }, vim.tbl_map(function(l)
+      return l.line
+    end, matcher.lines))
+    H.eq(1, matcher.dones)
+    H.eq(2, #finished)
+    cancel()
+  end)
+
+  H.it("feeds results as they arrive instead of waiting for exit", function()
+    local sylph = H.sylph()
+    local handler = sylph:process("sh", { "-c", "printf 'one\\n'; sleep 0.15; printf 'two\\n'" }, identity)
+    local matcher = fake_matcher()
+    local finished
+    handler({ launched_from_name = "" }, "", matcher, function(lines)
+      finished = lines
+    end)
+
+    H.wait(function()
+      return #matcher.lines == 1
+    end, 2000, "first line to be fed")
+    H.falsy(finished, "provider finished before the process exited")
+
+    H.wait(function()
+      return finished ~= nil
+    end, 3000, "provider to finish")
+    H.eq({ "one", "two" }, vim.tbl_map(function(l)
+      return l.line
+    end, matcher.lines))
+    H.ok(matcher.feeds >= 2, "results were fed incrementally")
+  end)
+
+  H.it("applies the postprocess function and drops nil results", function()
+    local sylph = H.sylph()
+    local handler = sylph:process("sh", { "-c", "printf 'keep\\ndrop\\nkeep2\\n'" }, function(_, line)
+      if line == "drop" then
+        return nil
+      end
+      return { line = line:upper(), location = { path = line } }
+    end)
+    local matcher = fake_matcher()
+    local finished
+    handler({ launched_from_name = "" }, "", matcher, function(lines)
+      finished = lines
+    end)
+    H.wait(function()
+      return finished ~= nil
+    end, 3000)
+    H.eq({ "KEEP", "KEEP2" }, vim.tbl_map(function(l)
+      return l.line
+    end, matcher.lines))
+  end)
+
+  H.it("reports a non-zero exit code and does not finish", function()
+    local sylph = H.sylph()
+    local errors = {}
+    H.stub(sylph, "print_err", function(fmt, ...)
+      errors[#errors + 1] = select("#", ...) > 0 and string.format(fmt, ...) or fmt
+    end)
+    local handler = sylph:process("sh", { "-c", "printf 'boom\\n' >&2; exit 3" }, identity)
+    local matcher = fake_matcher()
+    local finished = false
+    handler({ launched_from_name = "" }, "", matcher, function()
+      finished = true
+    end)
+
+    H.wait(function()
+      return #errors > 0
+    end, 3000, "an error to be reported")
+    H.settle(100)
+    H.falsy(finished, "a failed command must not report results")
+    H.ok(#errors > 0, "an error was reported")
+  end)
+
+  -- uv.spawn() signals failure by returning `nil, err`, but the provider only
+  -- checks the pid, so a missing executable leaves it waiting forever. Marked
+  -- as a known failure until the provider is rewritten.
+  H.xit("reports a missing executable instead of hanging", function()
+    local sylph = H.sylph()
+    local errors = {}
+    H.stub(sylph, "print_err", function(fmt, ...)
+      errors[#errors + 1] = select("#", ...) > 0 and string.format(fmt, ...) or fmt
+    end)
+    local handler = sylph:process("sylph-no-such-binary-xyz", {}, identity)
+    local matcher = fake_matcher()
+    H.no_error(function()
+      handler({ launched_from_name = "" }, "", matcher, function() end)
+    end, "spawn failure does not throw")
+    H.wait(function()
+      return #errors > 0
+    end, 500, "an error to be reported")
+  end)
+
+  H.it("cancel stops the process and suppresses results", function()
+    local sylph = H.sylph()
+    local handler = sylph:process("sh", { "-c", "sleep 5; printf 'late\\n'" }, identity)
+    local matcher = fake_matcher()
+    local finished = false
+    local cancel = handler({ launched_from_name = "" }, "", matcher, function()
+      finished = true
+    end)
+
+    H.no_error(cancel, "cancel does not throw")
+    H.settle(200)
+    H.falsy(finished, "cancelled provider must not report results")
+  end)
+end)
+
+H.describe("lsp provider", function()
+  -- The provider currently calls the (0.9 era) client.request API with a dot
+  -- instead of the method-style Client:request() API, so nothing is ever fed
+  -- on Neovim >= 0.11. This test pins down the intended behaviour so the
+  -- rewrite has something to aim at.
+  local function make_client(cwd)
+    return {
+      id = 1,
+      name = "fake-client",
+      request = function(self, method, params, handler, bufnr)
+        if type(self) ~= "table" then
+          -- provider used `client.request(...)` instead of `client:request(...)`
+          return true, 1
+        end
+        handler(nil, {
+          {
+            name = "sym",
+            location = {
+              uri = "file://" .. cwd .. "/lua/foo.lua",
+              range = { start = { line = 5, character = 2 } },
+            },
+          },
+        }, { method = method, params = params, bufnr = bufnr }, {})
+        return true, 7
+      end,
+      cancel_request = function(self, id) end,
+    }
+  end
+
+  H.xit("feeds one formatted line per symbol across all clients", function()
+    local sylph = H.sylph()
+    local cwd = vim.fn.getcwd()
+    H.stub(vim.lsp, "get_active_clients", function()
+      return { make_client(cwd) }
+    end)
+
+    local fed
+    local name = "lsp-test-filter"
+    sylph:register_filter(name, {
+      handler = function(window, query, callback)
+        return {
+          feed = function(_, lines)
+            fed = fed or {}
+            for _, l in ipairs(lines) do
+              fed[#fed + 1] = l
+            end
+          end,
+          done = function() end,
+          exit = function() end,
+        }
+      end,
+    })
+    sylph:init("lsp", name)
+
+    vim.api.nvim_buf_set_lines(sylph.window.inp, 0, 1, false, { "sym" })
+    H.wait(function()
+      return fed ~= nil
+    end, 500, "lsp results to be fed")
+
+    H.eq(1, #fed)
+    H.eq("lua/foo.lua:6:3: sym", fed[1].line)
+    H.eq({ path = "lua/foo.lua", row = 6, col = 3 }, fed[1].location)
+  end)
+end)
