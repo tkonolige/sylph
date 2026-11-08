@@ -200,6 +200,17 @@ function H.sylph()
   return s
 end
 
+-- Runs fn with Neovim's cwd set to dir, restoring it even when fn fails.
+function H.with_cwd(dir, fn)
+  local cwd = vim.fn.getcwd()
+  vim.cmd.cd({ args = { dir } })
+  local ok, err = pcall(fn)
+  vim.cmd.cd({ args = { cwd } })
+  if not ok then
+    error(err, 0)
+  end
+end
+
 function H.tmpdir_for(name)
   local dir = vim.fn.tempname() .. "-" .. name
   vim.fn.mkdir(dir, "p")

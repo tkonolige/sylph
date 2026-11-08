@@ -84,6 +84,26 @@ H.describe("process provider", function()
     end, matcher.lines))
   end)
 
+  H.it("reassembles lines split across reads, strips CRLF and flushes a trailing partial line", function()
+    local sylph = H.sylph()
+    local handler = sylph:process(
+      "sh",
+      { "-c", "printf 'alp'; sleep 0.15; printf 'ha\\r\\n'; printf 'beta'" },
+      identity
+    )
+    local matcher = fake_matcher()
+    local finished
+    handler({ launched_from_name = "" }, "", matcher, function(lines)
+      finished = lines
+    end)
+    H.wait(function()
+      return finished ~= nil
+    end, 3000, "provider to finish")
+    H.eq({ "alpha", "beta" }, vim.tbl_map(function(l)
+      return l.line
+    end, matcher.lines))
+  end)
+
   H.it("reports a non-zero exit code and does not finish", function()
     local sylph = H.sylph()
     local errors = {}
@@ -105,10 +125,7 @@ H.describe("process provider", function()
     H.ok(#errors > 0, "an error was reported")
   end)
 
-  -- uv.spawn() signals failure by returning `nil, err`, but the provider only
-  -- checks the pid, so a missing executable leaves it waiting forever. Marked
-  -- as a known failure until the provider is rewritten.
-  H.xit("reports a missing executable instead of hanging", function()
+  H.it("reports a missing executable instead of hanging", function()
     local sylph = H.sylph()
     local errors = {}
     H.stub(sylph, "print_err", function(fmt, ...)
@@ -116,12 +133,20 @@ H.describe("process provider", function()
     end)
     local handler = sylph:process("sylph-no-such-binary-xyz", {}, identity)
     local matcher = fake_matcher()
+    local finished
     H.no_error(function()
-      handler({ launched_from_name = "" }, "", matcher, function() end)
+      handler({ launched_from_name = "" }, "", matcher, function(lines)
+        finished = lines
+      end)
     end, "spawn failure does not throw")
     H.wait(function()
       return #errors > 0
     end, 500, "an error to be reported")
+    -- finishing (with no results) keeps the ui from waiting forever
+    H.ok(finished ~= nil, "provider finishes after a spawn failure")
+    H.eq({}, finished)
+    H.eq(1, matcher.dones)
+    H.eq(0, #matcher.lines)
   end)
 
   H.it("cancel stops the process and suppresses results", function()
@@ -136,6 +161,61 @@ H.describe("process provider", function()
     H.no_error(cancel, "cancel does not throw")
     H.settle(200)
     H.falsy(finished, "cancelled provider must not report results")
+  end)
+end)
+
+H.describe("files provider", function()
+  H.it("lists the files in the current directory with fd", function()
+    if vim.fn.executable("fd") == 0 then
+      H.skip("fd is not installed")
+    end
+    local dir = H.tmpdir_for("files")
+    vim.fn.writefile({ "one" }, dir .. "/one.txt")
+    vim.fn.writefile({ "two" }, dir .. "/two.txt")
+    local sylph = H.sylph()
+    H.with_cwd(dir, function()
+      sylph:init("files", "rust")
+      H.wait(function()
+        return sylph.window.lines and #sylph.window.lines > 0
+      end, 5000, "file results")
+      local names = vim.tbl_map(function(l)
+        return l.line
+      end, sylph.window.lines)
+      table.sort(names)
+      H.eq({ "one.txt", "two.txt" }, names)
+    end)
+  end)
+end)
+
+H.describe("grep provider", function()
+  H.it("finds matches in the current directory with rg", function()
+    if vim.fn.executable("rg") == 0 then
+      H.skip("rg is not installed")
+    end
+    local dir = H.tmpdir_for("grep")
+    vim.fn.writefile({ "alpha needle", "beta" }, dir .. "/a.txt")
+    vim.fn.writefile({ "gamma", "needle here" }, dir .. "/b.txt")
+    local sylph = H.sylph()
+    H.with_cwd(dir, function()
+      sylph:init("grep", "rust")
+      vim.api.nvim_buf_set_lines(sylph.window.inp, 0, 1, false, { "needle" })
+      H.wait(function()
+        return sylph.window.lines and #sylph.window.lines > 0
+      end, 5000, "grep results")
+
+      local found = vim.tbl_map(function(l)
+        return l.line
+      end, sylph.window.lines)
+      table.sort(found)
+      H.eq({ "a.txt:alpha needle", "b.txt:needle here" }, found)
+
+      local by_path = {}
+      for _, l in ipairs(sylph.window.lines) do
+        by_path[l.location.path] = l.location
+      end
+      H.eq({ path = "a.txt", row = "1", col = "7" }, by_path["a.txt"])
+      H.eq({ path = "b.txt", row = "2", col = "1" }, by_path["b.txt"])
+    end)
   end)
 end)
 

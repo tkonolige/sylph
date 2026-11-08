@@ -3,8 +3,6 @@
 -- The handler for each provider takes a window, query, matcher, and finished function.
 -- Call `matcher:feed(lines)` to incrementally provide lines to the filter/matcher.
 -- Call `matcher:done()` and `finished(lines)` when all lines have been collected.
-local util = require("util")
-
 -- Provider for the built in neovim lsp server
 local function lsp_handle(window, query, matcher, finished)
   local clients = vim.lsp.get_active_clients()
@@ -64,64 +62,111 @@ local function lsp_handle(window, query, matcher, finished)
 end
 sylph:register_provider("lsp", { handler = lsp_handle, run_on_input = true })
 
--- Helper to create a providers from the output of a terminal command
--- Accumulates all results of the running process before passing results to the callback.
--- TODO: buffer data until newline and incrementally process lines
+-- Accumulates streamed chunks of text and calls on_line for every complete
+-- line. A trailing partial line is held back until the rest of it arrives.
+local function line_reader(on_line)
+  local partial = ""
+  local function push(chunk)
+    local data = partial .. chunk
+    local start = 1
+    while true do
+      local nl = data:find("\n", start, true)
+      if nl == nil then
+        break
+      end
+      local line = data:sub(start, nl - 1)
+      if line:sub(-1) == "\r" then
+        line = line:sub(1, -2)
+      end
+      on_line(line)
+      start = nl + 1
+    end
+    partial = data:sub(start)
+  end
+  local function flush()
+    if partial ~= "" then
+      local line = partial
+      partial = ""
+      on_line(line)
+    end
+  end
+  return push, flush
+end
+
+-- Helper to create a provider from the output of a terminal command.
+-- Lines are postprocessed and fed to the matcher as they arrive, so results
+-- show up while the command is still running.
 function sylph:process(process_name, args, postprocess)
   return function(window, query, matcher, finished)
-    local uv = vim.loop
-    local stdout = uv.new_pipe(false)
-    local stderr = uv.new_pipe(false)
-    local lines = {}
-
-    local function onread(err, chunk)
-      assert(not err, err)
-      if chunk then
-        local chunk_lines = util.filter(util.map(function(x)
-          return postprocess(window, x)
-        end, util.split_lines(chunk)))
-        matcher:feed(chunk_lines)
-        util.append(lines, chunk_lines)
-      end
-    end
-
-    local function onreaderr(err, chunk)
-      if chunk then
-        sylph.print_err("sylph: Error while running command: %s", chunk)
-        return
-      end
-    end
-
+    local lines = {} -- all postprocessed lines, for the finished callback
+    local pending = {} -- postprocessed lines not yet fed to the matcher
+    local cancelled = false
     local exited = false
-    local function onexit(code, signal)
-      if code > 0 and not exited then
-        sylph.print_err("Command %s exited with code %s", process_name, code)
-        return
-      end
-      if not exited then
-        finished(lines)
-        matcher:done()
-        exited = true
+
+    local function feed()
+      if #pending > 0 then
+        matcher:feed(pending)
+        vim.list_extend(lines, pending)
+        pending = {}
       end
     end
 
-    local args_ = vim.deepcopy(args)
-    args_[#args_ + 1] = query
-    local handle
-    local pid
-    handle, pid = uv.spawn(process_name, { args = args_, stdio = { nil, stdout, stderr } }, onexit)
-    if pid == nil then
-      sylph.print_err("sylph. Error running command %s: %s", args_, handle)
+    local push, flush = line_reader(function(line)
+      local processed = postprocess(window, line)
+      if processed ~= nil then
+        pending[#pending + 1] = processed
+      end
+    end)
+
+    local cmd = vim.list_extend({ process_name }, args)
+    cmd[#cmd + 1] = query
+
+    local ok, proc = pcall(vim.system, cmd, {
+      text = true,
+      stdout = function(_, data)
+        if data == nil then
+          return
+        end
+        push(data)
+        feed()
+      end,
+      stderr = function(_, data)
+        if data ~= nil and data ~= "" then
+          sylph.print_err("sylph: Error while running command: %s", data)
+        end
+      end,
+    }, function(res)
+      if cancelled or exited then
+        return
+      end
+      exited = true
+      flush()
+      feed()
+      if res.code ~= 0 then
+        sylph.print_err("Command %s exited with code %s", process_name, res.code)
+        return
+      end
+      matcher:done()
+      finished(lines)
+    end)
+
+    if not ok then
+      -- vim.system throws synchronously when the command cannot be spawned
+      sylph.print_err("sylph: Error running command %s: %s", process_name, proc)
+      exited = true
+      matcher:done()
+      finished(lines)
+      return function() end
     end
-    uv.read_start(stdout, onread)
-    uv.read_start(stderr, onreaderr)
 
     return function()
-      if handle ~= nil and not exited then
-        exited = true
-        uv.process_kill(handle, 9)
-        handle = nil
+      if cancelled or exited then
+        return
       end
+      cancelled = true
+      pcall(function()
+        proc:kill("sigterm")
+      end)
     end
   end
 end
