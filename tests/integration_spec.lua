@@ -288,7 +288,7 @@ H.describe("window", function()
       if #raw == 0 then
         return false
       end
-      local ok, decoded = pcall(require("json").decode, raw[#raw])
+      local ok, decoded = pcall(vim.json.decode, raw[#raw])
       entry = ok and decoded or nil
       return entry ~= nil
     end, 2000, "selection to be logged")

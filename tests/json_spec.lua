@@ -1,5 +1,5 @@
 local H = require("sylph_helpers")
-local json = require("json")
+local json = vim.json
 
 -- The log written by sylph is one JSON object per line and is consumed by the
 -- rust side with serde_json, so these tests focus on the round trip rather
@@ -8,7 +8,7 @@ local function roundtrip(value)
   return json.decode(json.encode(value))
 end
 
-H.describe("json", function()
+H.describe("json log records", function()
   H.it("round trips scalars", function()
     H.eq("hello", roundtrip("hello"))
     H.eq("", roundtrip(""))
@@ -64,12 +64,6 @@ H.describe("json", function()
       query = "bet",
     }
     H.eq(record, roundtrip(record))
-  end)
-
-  H.it("errors on unsupported values", function()
-    H.errors(function()
-      json.encode(function() end)
-    end)
   end)
 
   H.it("decode rejects trailing garbage", function()

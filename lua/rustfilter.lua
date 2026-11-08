@@ -1,4 +1,3 @@
-local util = require("./util")
 local function file_exists(name)
   local f = io.open(name, "r")
   if f ~= nil then
@@ -39,7 +38,7 @@ local function handler(window, query, callback)
   return {
     lines = {},
     feed = function(self, lines)
-      util.append(self.lines, lines)
+      vim.list_extend(self.lines, lines)
       matcher:feed(lines)
     end,
     done = function(self)

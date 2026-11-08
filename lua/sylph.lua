@@ -1,7 +1,5 @@
 sylph = {} -- not local so we can all into this module from viml callbacks
 
-local json = require("json")
-local util = require("util")
 sylph.download = require("download")
 sylph.timer = require("timer")
 sylph.config = { num_lines = 10, debug = false, margin_side = 10 }
@@ -41,7 +39,7 @@ function sylph:init(provider_name, filter_name)
     print_err(
       "sylph: Error: provider %s not found. Available providers are %s",
       provider_name,
-      vim.inspect(util.keys(providers))
+      vim.inspect(vim.tbl_keys(providers))
     )
     return
   end
@@ -54,7 +52,7 @@ function sylph:init(provider_name, filter_name)
     print_err(
       "sylph: Error: filter %s not found. Available filters are %s",
       filter_name,
-      vim.inspect(util.keys(filters))
+      vim.inspect(vim.tbl_keys(filters))
     )
     return
   end
@@ -238,29 +236,20 @@ function sylph:init(provider_name, filter_name)
     self:draw(matched_lines)
   end
 
+  -- Appends the selection to the history log (one json object per line) that
+  -- the rust filter reads for frequency scoring.
   function window:write_selected(selected)
-    -- TODO: run in background thread
-    if output_file ~= nil then
-      vim.loop.fs_open(output_file, "a", 438, function(err, f)
-        if err then
-          print_err("Could not open output file for writing")
-          return
-        end
-        vim.loop.fs_write(
-          f,
-          json.encode({
-            lines = self.stored_lines,
-            launched_from = self.launched_from_name,
-            selected = selected,
-            provider = self.provider.name,
-            filter = self.filter.name,
-            query = self.query,
-          }),
-          -1 -- use existing file offset
-        )
-        vim.loop.fs_write(f, "\n", -1)
-        vim.loop.fs_close(f)
-      end)
+    local record = vim.json.encode({
+      lines = self.stored_lines,
+      launched_from = self.launched_from_name,
+      selected = selected,
+      provider = self.provider.name,
+      filter = self.filter.name,
+      query = self.query,
+    })
+    local ok, err = pcall(vim.fn.writefile, { record }, output_file, "a")
+    if not ok then
+      print_err("Could not append to %s: %s", output_file, err)
     end
   end
 
@@ -286,11 +275,9 @@ function sylph:init(provider_name, filter_name)
           return s
         end
       end
-      local formatted = util.map(format, { unpack(lines, 1, num_lines) })
-      for i, x in ipairs(formatted) do
-        if type(x) ~= "string" then
-          error(string.format("Line %d in filter lines is not a string. Actual value: %s", i, vim.inspect(x)))
-        end
+      local formatted = {}
+      for i = 1, num_lines do
+        formatted[i] = format(lines[i])
       end
       vim.schedule(function()
         if self.closing or self.buf == -1 or not vim.api.nvim_buf_is_valid(self.buf) then
