@@ -86,6 +86,15 @@ H.describe("window", function()
     H.eq(w.inp_win, vim.api.nvim_get_current_win(), "input window is focused")
     H.eq("__sylph", vim.fn.fnamemodify(vim.api.nvim_buf_get_name(w.buf), ":t"))
     H.eq("__sylph_input", vim.fn.fnamemodify(vim.api.nvim_buf_get_name(w.inp), ":t"))
+
+    local maps = {}
+    for _, map in ipairs(vim.api.nvim_buf_get_keymap(w.inp, "i")) do
+      maps[map.lhs] = map
+    end
+    for _, lhs in ipairs({ "<Esc>", "<CR>", "<C-J>", "<C-K>" }) do
+      H.ok(maps[lhs] ~= nil, lhs .. " is mapped in the input buffer")
+      H.ok(maps[lhs].callback ~= nil and maps[lhs].callback ~= 0, lhs .. " uses a lua callback")
+    end
   end)
 
   H.it("draws provider results into the results buffer", function()
@@ -96,6 +105,25 @@ H.describe("window", function()
     H.eq({ "alpha.txt", "beta.txt", "gamma.txt" }, H.buf_text(w.buf))
     H.eq(3, vim.api.nvim_win_get_height(w.win))
     H.eq(0, w.selected)
+  end)
+
+  H.it("draws results from a filter that calls back synchronously", function()
+    local sync_filter = {
+      handler = function(window, query, callback)
+        return {
+          feed = function() end,
+          done = function()
+            callback(vim.deepcopy(sample_lines()))
+          end,
+          exit = function() end,
+        }
+      end,
+    }
+    local w = open(static_provider(sample_lines()), sync_filter)
+    H.wait(function()
+      return #buffer_lines(w.buf) == 3
+    end, 2000, "synchronous results")
+    H.eq({ "alpha.txt", "beta.txt", "gamma.txt" }, H.buf_text(w.buf))
   end)
 
   H.it("respects config.num_lines", function()
@@ -234,8 +262,28 @@ H.describe("window", function()
     H.eq(launched, entry.launched_from)
   end)
 
+  H.it("opens paths containing spaces", function()
+    local dir = H.tmpdir_for("spaces")
+    local target = dir .. "/with space.txt"
+    vim.fn.writefile({ "one", "two" }, target)
+    local lines = { { line = "with space.txt", location = { path = target, row = 2, col = 1 } } }
+    local w = open(static_provider(lines))
+    H.wait(function()
+      return w.lines and #w.lines == 1
+    end, 2000, "results")
+
+    local window = H.sylph().window
+    H.no_error(function()
+      window:enter()
+    end, "enter does not error")
+    H.wait(function()
+      return vim.fn.bufname() == target
+    end, 2000, "target buffer to be opened")
+    H.eq(2, vim.api.nvim_win_get_cursor(0)[1])
+  end)
+
   H.it("close_window closes both windows and wipes their buffers", function()
-    local w = open()
+    local w, _, _, filter = open()
     H.wait(function()
       return w.lines and #w.lines == 3
     end, 2000, "results")
@@ -252,6 +300,8 @@ H.describe("window", function()
     H.no_error(function()
       H.sylph():close_window()
     end, "closing twice does not error")
+    H.eq(nil, H.sylph().window, "the window reference is cleared")
+    H.eq(1, filter.exits, "the filter is torn down exactly once")
   end)
 
   H.it("closes automatically when the input window loses focus", function()
@@ -272,8 +322,8 @@ H.describe("window", function()
     local sylph = H.sylph()
     sylph.window = nil
     local errors = {}
-    H.stub(vim.api, "nvim_err_writeln", function(msg)
-      errors[#errors + 1] = msg
+    H.stub(vim, "notify", function(msg, level)
+      errors[#errors + 1] = { msg = msg, level = level }
     end)
 
     H.no_error(function()
@@ -282,7 +332,8 @@ H.describe("window", function()
     H.wait(function()
       return #errors == 1
     end, 1000, "error to be reported")
-    H.matches(errors[1], "provider no%-such%-provider not found")
+    H.matches(errors[1].msg, "provider no%-such%-provider not found")
+    H.eq(vim.log.levels.ERROR, errors[1].level)
     H.eq(nil, sylph.window, "no window was created")
   end)
 
@@ -290,8 +341,8 @@ H.describe("window", function()
     local sylph = H.sylph()
     sylph.window = nil
     local errors = {}
-    H.stub(vim.api, "nvim_err_writeln", function(msg)
-      errors[#errors + 1] = msg
+    H.stub(vim, "notify", function(msg, level)
+      errors[#errors + 1] = { msg = msg, level = level }
     end)
 
     H.no_error(function()
@@ -300,7 +351,8 @@ H.describe("window", function()
     H.wait(function()
       return #errors == 1
     end, 1000, "error to be reported")
-    H.matches(errors[1], "filter no%-such%-filter not found")
+    H.matches(errors[1].msg, "filter no%-such%-filter not found")
+    H.eq(vim.log.levels.ERROR, errors[1].level)
     H.eq(nil, sylph.window, "no window was created")
   end)
 end)

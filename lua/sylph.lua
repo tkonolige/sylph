@@ -9,25 +9,17 @@ sylph.config = { num_lines = 10, debug = false, margin_side = 10 }
 --------------------------------
 -- Globals
 --------------------------------
-local default_provider_args = {
-  run_on_input = false,
-  handler = nil, -- function(query: String, callback: Function(List<String>))
-}
-
 local providers = {}
 local filters = {}
-
-local window -- need to store a reference to the shown window so we can set keymaps for it
 
 local output_file = vim.api.nvim_eval('expand("~/.cache/nvim/sylph.log")')
 
 local function print_err(fmt, ...)
-  local args = { ... }
+  local err_msg = select("#", ...) == 0 and fmt or string.format(fmt, ...)
   vim.schedule(function()
-    local err_msg = (args == nil) and fmt or string.format(fmt, unpack(args))
     -- Close window first so error message is displayed afterwards
     sylph:close_window()
-    vim.api.nvim_err_writeln(string.format("Sylph error: %s", err_msg))
+    vim.notify(string.format("Sylph error: %s", err_msg), vim.log.levels.ERROR)
   end)
 end
 
@@ -40,7 +32,7 @@ sylph.print_err = print_err
 local default_filter = "rust"
 
 function sylph:init(provider_name, filter_name)
-  vim.api.nvim_command("stopinsert!")
+  vim.cmd.stopinsert()
   local provider = providers[provider_name]
   if provider == nil then
     print_err(
@@ -68,8 +60,8 @@ function sylph:init(provider_name, filter_name)
   local window = {
     provider = provider,
     filter = filter,
-    launched_from = vim.api.nvim_eval('bufnr("%")'),
-    launched_from_name = vim.api.nvim_eval('expand("%")'),
+    launched_from = vim.api.nvim_get_current_buf(),
+    launched_from_name = vim.fn.expand("%"),
     query = "",
     running_proc = nil,
     selected = 0,
@@ -103,123 +95,142 @@ function sylph:init(provider_name, filter_name)
         style = "minimal" }
     )
 
-    vim.api.nvim_buf_set_option(self.buf, "filetype", "sylph")
-    vim.api.nvim_buf_set_option(self.inp, "filetype", "sylph")
-    vim.api.nvim_buf_set_option(self.inp, "buftype", "prompt")
-    vim.api.nvim_buf_set_option(self.inp, "bufhidden", "wipe")
-    vim.api.nvim_buf_set_option(self.buf, "bufhidden", "wipe")
-    vim.api.nvim_call_function("prompt_setprompt", { self.inp, "" })
-    vim.api.nvim_command("startinsert!")
+    vim.bo[self.buf].filetype = "sylph"
+    vim.bo[self.inp].filetype = "sylph"
+    vim.bo[self.inp].buftype = "prompt"
+    vim.bo[self.inp].bufhidden = "wipe"
+    vim.bo[self.buf].bufhidden = "wipe"
+    vim.fn.prompt_setprompt(self.inp, "")
+    vim.cmd.startinsert({ bang = true })
 
+    -- on_lines also reports programmatic buffer changes (tests, other
+    -- plugins) in a single event, unlike TextChanged/TextChangedI.
     vim.api.nvim_buf_attach(self.inp, false, {
-      on_lines = function(_, _, _, f, l)
-        self:on_input(f, l)
+      on_lines = function()
+        self:on_input()
       end,
     })
 
-    vim.api.nvim_buf_set_keymap(
-      self.inp,
-      "i",
-      "<esc>",
-      "<C-[>:lua sylph:close_window()<CR>",
-      { nowait = true, silent = true }
-    )
-    vim.api.nvim_buf_set_keymap(
-      self.inp,
-      "i",
-      "<CR>",
-      "<C-o>:lua sylph:enter()<CR>",
-      { nowait = true, silent = true }
-    )
-    vim.api.nvim_buf_set_keymap(
-      self.inp,
-      "i",
-      "<C-J>",
-      "<C-[>:lua sylph:move(1)<CR>a",
-      { nowait = true, silent = true, noremap = true }
-    )
-    vim.api.nvim_buf_set_keymap(
-      self.inp,
-      "i",
-      "<C-K>",
-      "<C-[>:lua sylph:move(-1)<CR>a",
-      { nowait = true, silent = true, noremap = true }
-    )
+    local map_opts = { buffer = self.inp, nowait = true, silent = true }
+    vim.keymap.set("i", "<Esc>", function()
+      self:close()
+    end, map_opts)
+    vim.keymap.set("i", "<CR>", function()
+      self:enter()
+    end, map_opts)
+    vim.keymap.set("i", "<C-J>", function()
+      self:move(1)
+    end, map_opts)
+    vim.keymap.set("i", "<C-K>", function()
+      self:move(-1)
+    end, map_opts)
 
-    -- automatically close window when we loose focus
-    vim.api.nvim_command("au WinLeave <buffer> :lua sylph:close_window()")
-    -- Leave the user in normal mode when the window closes. Its confusing if
-    -- the user ends up in insert mode
-    vim.api.nvim_command("au WinLeave <buffer> stopi")
+    -- Close when the input window loses focus, and leave the user in normal
+    -- mode afterwards. The group makes these autocmds removable and keeps
+    -- them from piling up when sylph is opened repeatedly.
+    self.augroup = vim.api.nvim_create_augroup("Sylph" .. self.inp, { clear = true })
+    vim.api.nvim_create_autocmd("WinLeave", {
+      group = self.augroup,
+      buffer = self.inp,
+      once = true,
+      callback = function()
+        sylph:close_window()
+        vim.cmd.stopinsert()
+      end,
+    })
 
     -- run initial provider
     if not self.provider.run_on_input then
       sylph.timer.start("all")
-      sylph.timer.start("provider")
-      local matcher = self.filter.handler(self, self.query,
-        function(matched_lines)
-          sylph.window:lines_callback(matched_lines)
-        end)
-      self.filter_stop = function() matcher:exit() end
-      self.provider_stop = self.provider.handler(self, self.query, matcher, function(lines)
-        sylph.timer.stop("provider")
-        sylph.timer.statistic("provider", "time/line", function(t) return t / #lines end)
-        sylph.timer.statistic("provider", "lines", function(t) return #lines end)
-        if lines ~= nil then
-          self.stored_lines = lines -- prevent on input handler from running until this one has run
-        end
-      end)
+      self:run_provider()
     end
   end
 
-  function window:on_input(firstline, lastline)
-    -- First line contains the users input, so we only check for changes there
-    if firstline == 0 then
-      sylph.timer.start("all")
-      self.query = vim.api.nvim_buf_get_lines(self.inp, 0, 1, false)[1]
-      if self.provider.run_on_input then
-        -- schedule query to run after 100ms
-        if self.throttle ~= nil then
-          self.throttle:stop()
-          self.throttle:close()
-          self.throttle = nil
-        end
-        self.throttle = vim.defer_fn(function()
-          if self.provider_stop ~= nil then
-            self.provider_stop()
-            self.provider_stop = nil
-          end
-          sylph.timer.start("provider")
-          local matcher = self.filter.handler(self, self.query,
-            function(matched_lines)
-              sylph.window:lines_callback(matched_lines)
-            end)
-          self.filter_stop = function() matcher:exit() end
-          self.provider_stop = self.provider.handler(self, self.query, matcher, function(lines)
-            sylph.timer.stop("provider")
-            sylph.timer.statistic("provider", "time/line", function(t) return t / #lines end)
-            sylph.timer.statistic("provider", "lines", function(t) return #lines end)
-            self.stored_lines = lines
-            sylph.timer.start("filter")
-          end)
-          self.throttle = nil
-        end, 100)
-      else
-        if self.stored_lines ~= nil then
-          sylph.timer.start("filter")
-          local matcher = self.filter.handler(self, self.query,
-            function(matched_lines)
-              sylph.window:lines_callback(matched_lines)
-            end)
-          matcher:feed(self.stored_lines)
-          matcher:done()
-        end
+  -- Stops the filter and provider that are currently running.
+  function window:stop_running()
+    if self.provider_stop ~= nil then
+      self.provider_stop()
+      self.provider_stop = nil
+    end
+    if self.filter_stop ~= nil then
+      self.filter_stop()
+      self.filter_stop = nil
+    end
+  end
+
+  -- Runs the filter and provider for the current query. Results are only
+  -- usable once the provider has finished, which is what stores the lines for
+  -- later re-filtering.
+  function window:run_provider()
+    self:stop_running()
+    sylph.timer.start("provider")
+    local matcher = self.filter.handler(self, self.query, function(matched_lines)
+      self:lines_callback(matched_lines)
+    end)
+    self.filter_stop = function()
+      matcher:exit()
+    end
+    self.provider_stop = self.provider.handler(self, self.query, matcher, function(lines)
+      sylph.timer.stop("provider")
+      sylph.timer.statistic("provider", "time/line", function(t)
+        return t / #lines
+      end)
+      sylph.timer.statistic("provider", "lines", function()
+        return #lines
+      end)
+      if lines ~= nil then
+        -- prevent the on input handler from filtering until the provider has
+        -- produced something
+        self.stored_lines = lines
+        sylph.timer.start("filter")
       end
+    end)
+  end
+
+  function window:on_input()
+    if self.closing then
+      return
+    end
+    sylph.timer.start("all")
+    self.query = vim.api.nvim_buf_get_lines(self.inp, 0, 1, false)[1] or ""
+    if self.provider.run_on_input then
+      -- schedule query to run after 100ms
+      if self.throttle ~= nil then
+        self.throttle:stop()
+        self.throttle:close()
+        self.throttle = nil
+      end
+      self.throttle = vim.defer_fn(function()
+        self.throttle = nil
+        if self.closing then
+          return
+        end
+        sylph.timer.start("all")
+        self:run_provider()
+      end, 100)
+    elseif self.stored_lines ~= nil then
+      -- only the query changed, so re-filter the lines we already have
+      if self.filter_stop ~= nil then
+        self.filter_stop()
+        self.filter_stop = nil
+      end
+      sylph.timer.start("filter")
+      local matcher = self.filter.handler(self, self.query, function(matched_lines)
+        self:lines_callback(matched_lines)
+      end)
+      self.filter_stop = function()
+        matcher:exit()
+      end
+      matcher:feed(self.stored_lines)
+      matcher:done()
     end
   end
 
   function window:lines_callback(matched_lines)
     sylph.timer.stop("filter")
+    if self.closing then
+      return
+    end
     -- sylph.timer.statistic("filter", "time/line", function(t) return t/#self.stored_lines end)
     self:draw(matched_lines)
   end
@@ -304,57 +315,62 @@ function sylph:init(provider_name, filter_name)
   end
 
   function window:enter()
-    if self.selected >= 0 and self.selected < #self.lines then
-      -- selected is 0-indexed
-      self:write_selected(self.lines[self.selected + 1])
-      if self.filter.on_selected ~= nil then
-        self.filter.on_selected(self.lines[self.selected + 1])
-      end
-      window:close()
-
-      local loc = self.lines[self.selected + 1].location
-      -- try to jump to line if it exists
-      local offset = ""
-      if loc.row ~= nil then
-        offset = "+" .. loc.row .. " "
-      end
-      -- open current buffer for file if it exists
-      local buf = vim.api.nvim_eval('bufnr("' .. loc.path .. '")')
-      local cmd
-      if buf ~= -1 then
-        cmd = ":b " .. offset .. buf
-      else
-        cmd = ":e " .. offset .. loc.path
-      end
-      vim.schedule(function()
-        vim.api.nvim_command(cmd)
-        if loc.row ~= nil then
-          vim.call("cursor", loc.row, loc.col)
-          -- center cursor in window
-          vim.api.nvim_command("normal! zz")
-        end
-      end)
+    local line = self.lines[self.selected + 1]
+    if line == nil then
+      return
     end
+    -- selected is 0-indexed
+    self:write_selected(line)
+    if self.filter.on_selected ~= nil then
+      self.filter.on_selected(line)
+    end
+    local loc = line.location
+    self:close()
+
+    vim.schedule(function()
+      -- bufadd/bufload avoid building a `:edit`/`:buffer` command string, so
+      -- paths with spaces or cmdline metacharacters work as-is
+      local buf = vim.fn.bufadd(loc.path)
+      vim.fn.bufload(buf)
+      vim.api.nvim_win_set_buf(0, buf)
+      if loc.row ~= nil then
+        local row = math.min(math.max(loc.row, 1), vim.api.nvim_buf_line_count(buf))
+        vim.api.nvim_win_set_cursor(0, { row, math.max((loc.col or 1) - 1, 0) })
+        -- center cursor in window
+        vim.cmd.normal({ args = { "zz" }, bang = true })
+      end
+    end)
   end
 
   function window:close()
-    if self.win ~= -1 then
-      vim.api.nvim_win_close(self.win, true)
-      self.win = -1
+    if self.closing then
+      return
     end
-    if self.inp_win ~= -1 then
-      vim.api.nvim_win_close(self.inp_win, true)
-      self.inp_win = -1
+    self.closing = true
+
+    -- stop anything that could still call back into this window
+    self:stop_running()
+    if self.throttle ~= nil then
+      self.throttle:stop()
+      self.throttle:close()
+      self.throttle = nil
     end
-    window = nil
-    if self.provider_stop ~= nil then
-      self.provider_stop()
+    if self.augroup ~= nil then
+      vim.api.nvim_clear_autocmds({ group = self.augroup })
     end
-    if self.filter_stop ~= nil then
-      self.filter_stop()
+
+    for _, win in ipairs({ self.win, self.inp_win }) do
+      if win ~= nil and win ~= -1 and vim.api.nvim_win_is_valid(win) then
+        vim.api.nvim_win_close(win, true)
+      end
     end
+    self.win = -1
+    self.inp_win = -1
     self.buf = -1
     self.inp = -1
+    if sylph.window == self then
+      sylph.window = nil
+    end
   end
 
   window:create()
@@ -366,14 +382,6 @@ function sylph:close_window()
   if sylph.window ~= nil then
     sylph.window:close()
   end
-end
-
-function sylph:enter()
-  sylph.window:enter()
-end
-
-function sylph:move(dir)
-  sylph.window:move(dir)
 end
 
 function sylph:register_provider(name, initializer)
@@ -398,6 +406,6 @@ require("rustfilter")
 require("providers")
 
 -- Let the user know that sylph has been initialized
-vim.api.nvim_command("doautocmd <nomodeline> User SylphStarted")
+vim.api.nvim_exec_autocmds("User", { pattern = "SylphStarted" })
 
 return sylph
