@@ -10,7 +10,9 @@ sylph.config = { num_lines = 10, debug = false, margin_side = 10 }
 local providers = {}
 local filters = {}
 
-local output_file = vim.api.nvim_eval('expand("~/.cache/nvim/sylph.log")')
+-- History log read by the rust filter for frequency scoring. The location is
+-- deliberately fixed (not stdpath("cache")) so other tools can find it.
+local output_file = vim.fn.expand("~/.cache/nvim/sylph.log")
 
 local function print_err(fmt, ...)
   local err_msg = select("#", ...) == 0 and fmt or string.format(fmt, ...)

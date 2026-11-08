@@ -61,6 +61,42 @@ H.describe("timer", function()
     H.eq({ 4, 6 }, timer.times["provider lines"])
   end)
 
+  H.it("statistic without a completed sample is ignored", function()
+    reset()
+    H.no_error(function()
+      timer.statistic("never-started", "lines", function()
+        return 1
+      end)
+    end)
+    H.eq(nil, timer.times["never-started lines"])
+  end)
+
+  H.it("does not leak globals", function()
+    reset()
+    H.stub(_G, "print", function() end)
+    timer.start("work")
+    H.settle(5)
+    timer.stop("work")
+    timer.statistic("work", "lines", function()
+      return 1
+    end)
+    timer.report()
+    H.eq(nil, rawget(_G, "s"))
+    H.eq(nil, rawget(_G, "n"))
+  end)
+
+  H.it("report leaves the recorded samples untouched", function()
+    reset()
+    for _, ms in ipairs({ 3, 1, 2 }) do
+      timer.start("work")
+      H.settle(ms)
+      timer.stop("work")
+    end
+    local before = vim.deepcopy(timer.times.work)
+    timer.report()
+    H.eq(before, timer.times.work)
+  end)
+
   H.it("report prints a header and one row per measurement", function()
     reset()
     timer.start("a")

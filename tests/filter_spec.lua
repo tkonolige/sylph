@@ -66,6 +66,22 @@ H.describe("rust filter", function()
     H.eq("gamma.txt", window.lines[1].line, "the best match is ranked first")
   end)
 
+  H.it("only the newest query is delivered", function()
+    local window = open_with_rust_filter()
+    wait_for_results(window)
+
+    -- two queries in the same tick: the first poll is superseded
+    vim.api.nvim_buf_set_lines(window.inp, 0, 1, false, { "beta" })
+    vim.api.nvim_buf_set_lines(window.inp, 0, 1, false, { "gamma" })
+
+    H.wait(function()
+      return window.lines[1] ~= nil and window.lines[1].line == "gamma.txt"
+    end, 3000, "gamma.txt to be ranked first")
+    H.settle(200)
+    H.eq("gamma.txt", window.lines[1].line, "a stale query did not overwrite the results")
+    H.eq("gamma", window.query)
+  end)
+
   H.it("re-runs the filter on input without re-running the provider", function()
     local window = open_with_rust_filter()
     wait_for_results(window)

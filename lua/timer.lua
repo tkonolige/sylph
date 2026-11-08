@@ -1,39 +1,46 @@
+local uv = vim.uv or vim.loop
+
 local M = {}
 
 M.timers = {}
 M.times = {}
 
+local function now()
+  return uv.hrtime() / 1e9
+end
+
 function M.start(name)
-  M.timers[name] = vim.fn.reltimefloat(vim.fn.reltime())
+  M.timers[name] = now()
 end
 
 function M.stop(name)
-  if M.timers[name] ~= nil then
-    local t = vim.fn.reltimefloat(vim.fn.reltime()) - M.timers[name]
-    M.timers[name] = nil
-    if M.times[name] == nil then
-      M.times[name] = {t}
-    else
-      table.insert(M.times[name], t)
-    end
+  local started = M.timers[name]
+  if started == nil then
+    return
   end
+  M.timers[name] = nil
+  M.times[name] = M.times[name] or {}
+  table.insert(M.times[name], now() - started)
 end
 
+-- Records a value derived from the last completed sample of `name`, e.g.
+-- statistic("provider", "lines", function() return #lines end).
 function M.statistic(name, subname, func)
-  s = func(M.times[name][#M.times[name]])
-  n = name .. " " .. subname
-  if M.times[n] == nil then
-    M.times[n] = {s}
-  else
-    table.insert(M.times[n], s)
+  local samples = M.times[name]
+  if samples == nil or #samples == 0 then
+    return
   end
+  local key = name .. " " .. subname
+  M.times[key] = M.times[key] or {}
+  table.insert(M.times[key], func(samples[#samples]))
 end
 
 local function median(xs)
+  table.sort(xs)
   if #xs % 2 == 1 then
-    return xs[math.floor(#xs/2)+1]
+    return xs[math.floor(#xs / 2) + 1]
   else
-    return (xs[math.floor(#xs/2)] + xs[math.floor(#xs/2)+1]) / 2
+    return (xs[math.floor(#xs / 2)] + xs[math.floor(#xs / 2) + 1]) / 2
   end
 end
 
@@ -42,7 +49,7 @@ local function mean(xs)
   for _, x in ipairs(xs) do
     sum = sum + x
   end
-  return sum/#xs
+  return sum / #xs
 end
 
 local function maximum(xs)
@@ -56,7 +63,7 @@ end
 function M.report()
   print("name    mean    median    max")
   for name, times in pairs(M.times) do
-    print(string.format("%s  %f  %f  %f", name, mean(times), median(times), maximum(times)))
+    print(string.format("%s  %f  %f  %f", name, mean(times), median(vim.deepcopy(times)), maximum(times)))
   end
 end
 
