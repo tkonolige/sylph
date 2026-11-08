@@ -31,6 +31,9 @@ sylph.print_err = print_err
 
 local default_filter = "rust"
 
+-- Highlight group for the selected result. Users can override it.
+vim.api.nvim_set_hl(0, "SylphSelection", { link = "StatusLine", default = true })
+
 function sylph:init(provider_name, filter_name)
   vim.cmd.stopinsert()
   local provider = providers[provider_name]
@@ -262,7 +265,7 @@ function sylph:init(provider_name, filter_name)
   end
 
   function window:draw(lines)
-    if lines ~= nil then
+    if lines ~= nil and not self.closing then
       sylph.timer.start("draw")
       self.lines = lines
       self.selected = 0
@@ -290,27 +293,41 @@ function sylph:init(provider_name, filter_name)
         end
       end
       vim.schedule(function()
-        if self.buf ~= -1 then
-          vim.api.nvim_buf_set_lines(self.buf, 0, -1, false, formatted)
-          vim.api.nvim_win_set_height(self.win, num_lines)
-          self:update_highlights()
-          sylph.timer.stop("draw")
-          sylph.timer.stop("all")
+        if self.closing or self.buf == -1 or not vim.api.nvim_buf_is_valid(self.buf) then
+          return
         end
+        vim.api.nvim_buf_set_lines(self.buf, 0, -1, false, formatted)
+        vim.api.nvim_win_set_height(self.win, num_lines)
+        self:update_highlights()
+        sylph.timer.stop("draw")
+        sylph.timer.stop("all")
       end)
     end
   end
 
   window.namespace = vim.api.nvim_create_namespace("sylph")
+
+  -- Moves the highlight extmark onto the selected line. Called directly from
+  -- keymap callbacks and from inside draw()'s scheduled callback, so it must
+  -- stay synchronous: updating it lazily would make the highlight lag one
+  -- event loop iteration behind the selection.
   function window:update_highlights()
-    vim.schedule(function()
-      vim.api.nvim_buf_clear_namespace(self.buf, self.namespace, 0, -1)
-      vim.api.nvim_buf_add_highlight(self.buf, self.namespace, "StatusLine", self.selected, 0, -1)
-    end)
+    if self.closing or self.buf == -1 or not vim.api.nvim_buf_is_valid(self.buf) then
+      return
+    end
+    self.selection_mark = vim.api.nvim_buf_set_extmark(self.buf, self.namespace, self.selected, 0, {
+      id = self.selection_mark,
+      line_hl_group = "SylphSelection",
+    })
   end
 
   function window:move(dir)
-    self.selected = (self.selected + dir) % #self.lines
+    -- only lines that are actually drawn can be selected
+    local shown = math.min(#self.lines, sylph.config.num_lines)
+    if shown == 0 then
+      return
+    end
+    self.selected = (self.selected + dir) % shown
     self:update_highlights()
   end
 

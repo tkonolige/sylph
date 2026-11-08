@@ -148,32 +148,66 @@ H.describe("window", function()
     H.matches(H.buf_text(w.buf)[1], "^alpha%.txt +%d+%.%d +%d+%.%d +%d+%.%d$")
   end)
 
+  local function marked_rows(w)
+    local rows = {}
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(w.buf, w.namespace, 0, -1, {})) do
+      rows[mark[2]] = true
+    end
+    return rows
+  end
+
   H.it("moves the selection, wraps around and highlights the selected line", function()
     local w = open()
     H.wait(function()
       return w.lines and #w.lines == 3
     end, 2000, "results")
 
+    H.wait(function()
+      return marked_rows(w)[0] == true
+    end, 1000, "initial highlight")
+    H.eq(1, #vim.api.nvim_buf_get_extmarks(w.buf, w.namespace, 0, -1, {}), "one highlight extmark")
+
     w:move(1)
     H.eq(1, w.selected)
+    -- updated synchronously, so it never lags a frame behind the selection
+    H.eq({ [1] = true }, marked_rows(w), "highlight follows the selection")
+    H.eq(1, #vim.api.nvim_buf_get_extmarks(w.buf, w.namespace, 0, -1, {}), "the extmark is moved")
+
     w:move(1)
     H.eq(2, w.selected)
     w:move(1)
     H.eq(0, w.selected, "wraps forwards")
     w:move(-1)
     H.eq(2, w.selected, "wraps backwards")
+    H.eq({ [2] = true }, marked_rows(w))
+  end)
 
-    local function highlighted_rows()
-      local rows = {}
-      for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(w.buf, w.namespace, 0, -1, {})) do
-        rows[mark[2]] = true
-      end
-      return rows
-    end
+  H.it("only selects lines that are displayed", function()
+    local sylph = H.sylph()
+    sylph.config.num_lines = 2
+    local w = open()
     H.wait(function()
-      return highlighted_rows()[2] == true
-    end, 1000, "selected row to be highlighted")
-    H.eq({ [2] = true }, highlighted_rows(), "only the selected row is highlighted")
+      return #buffer_lines(w.buf) == 2
+    end, 2000, "two result lines")
+    H.eq({ "alpha.txt", "beta.txt" }, H.buf_text(w.buf))
+
+    w:move(1)
+    H.eq(1, w.selected)
+    w:move(1)
+    H.eq(0, w.selected, "wraps at the last displayed line, not the last stored line")
+    H.no_error(function()
+      w:move(-1)
+    end)
+    H.eq(1, w.selected)
+  end)
+
+  H.it("moving is a no-op when there are no results", function()
+    local w = open(static_provider({}))
+    H.settle(100)
+    H.no_error(function()
+      w:move(1)
+    end, "moving without results does not error")
+    H.eq(0, w.selected)
   end)
 
   H.it("keeps the query in sync and re-filters stored lines", function()
@@ -235,7 +269,6 @@ H.describe("window", function()
     end, 2000, "results")
 
     local log = vim.fn.expand("~/.cache/nvim/sylph.log")
-    local size_before = vim.fn.getfsize(log)
 
     local window = H.sylph().window
     H.no_error(function()
@@ -248,12 +281,17 @@ H.describe("window", function()
     H.eq(2, vim.api.nvim_win_get_cursor(0)[1], "cursor is on the selected row")
     H.eq("alpha.txt", selected.line, "filter.on_selected was called")
 
+    -- the log is written asynchronously, so wait for a complete record
+    local entry
     H.wait(function()
-      return vim.fn.getfsize(log) > size_before
+      local raw = vim.fn.readfile(log)
+      if #raw == 0 then
+        return false
+      end
+      local ok, decoded = pcall(require("json").decode, raw[#raw])
+      entry = ok and decoded or nil
+      return entry ~= nil
     end, 2000, "selection to be logged")
-
-    local raw = vim.fn.readfile(log)
-    local entry = require("json").decode(raw[#raw])
     H.eq("alpha.txt", entry.selected.line)
     H.eq(2, #entry.lines)
     H.eq("", entry.query)
