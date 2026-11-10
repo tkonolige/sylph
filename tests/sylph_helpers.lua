@@ -165,6 +165,13 @@ function H.stub(tbl, key, value)
   return value
 end
 
+-- Registers a teardown callback, run by H.reset() after every test (even when
+-- the test failed). Used for external processes and other resources that the
+-- stub registry does not cover.
+function H.on_reset(fn)
+  restores[#restores + 1] = fn
+end
+
 --------------------------------
 -- Accessors / fixtures
 --------------------------------

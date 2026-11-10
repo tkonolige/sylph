@@ -20,7 +20,12 @@ vim.env.HOME = sandbox
 vim.env.XDG_CONFIG_HOME = sandbox .. "/config"
 vim.fn.mkdir(vim.fn.expand("~/.cache/nvim"), "p")
 
-local specs = vim.fn.glob(root .. "/tests/*_spec.lua", true, true)
+-- SYLPH_SPEC only loads matching spec files, SYLPH_TEST only runs tests whose
+-- name contains the given string (useful for the slower end to end specs).
+local spec_pattern = vim.env.SYLPH_SPEC or "*_spec.lua"
+local test_filter = vim.env.SYLPH_TEST
+
+local specs = vim.fn.glob(root .. "/tests/" .. spec_pattern, true, true)
 table.sort(specs)
 
 for _, spec in ipairs(specs) do
@@ -35,6 +40,9 @@ local passed, failed, skipped, xfailed = 0, 0, 0, 0
 local failures = {}
 
 for _, t in ipairs(H.tests()) do
+  if test_filter ~= nil and test_filter ~= "" and not t.name:find(test_filter, 1, true) then
+    goto continue
+  end
   H.reset()
   local ok, err = pcall(t.fn)
   H.reset()
@@ -61,6 +69,7 @@ for _, t in ipairs(H.tests()) do
     io.write(msg .. "\n")
     failures[#failures + 1] = msg
   end
+  ::continue::
 end
 
 io.write(("\n%d passed, %d failed, %d skipped, %d expected failures\n"):format(passed, failed, skipped, xfailed))
