@@ -244,7 +244,7 @@ function H.reset()
       end)
     end
     s.window = nil
-    s.config = { num_lines = 10, debug = false, margin_side = 10 }
+    s.config = { num_lines = 10, debug = false, margin_side = 10, filter_feed_batch = 1500 }
   end
 
   if #vim.api.nvim_list_wins() > 1 then

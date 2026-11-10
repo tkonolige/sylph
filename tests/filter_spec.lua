@@ -165,6 +165,53 @@ H.describe("rust filter", function()
     H.eq({ "own-two" }, line_names(window))
   end)
 
+  H.it("feeds a large refilter in bounded batches before completing", function()
+    local sylph = H.sylph()
+    sylph.config.filter_feed_batch = 2
+
+    local stored = {}
+    for i = 1, 5 do
+      stored[#stored + 1] = { line = "line-" .. i, location = { path = "path-" .. i } }
+    end
+    local provider = {
+      run_on_input = false,
+      handler = function(window, query, matcher, finished)
+        matcher:feed(stored)
+        matcher:done()
+        finished(stored)
+      end,
+    }
+    local name = "batch-provider-" .. (counter + 1)
+    sylph:register_provider(name, provider)
+    sylph:init(name, "rust")
+    local window = sylph.window
+
+    H.wait(function()
+      return window.lines and #window.lines == 5
+    end, 3000, "all fed lines to be matched")
+
+    -- refiltering feeds all stored lines at once; with a batch size of 2 that
+    -- has to happen over several main loop turns, and done may only be sent
+    -- after the last batch (otherwise results would miss lines)
+    local batches_before = sylph.filter_feed_batches
+    local previous_lines = window.lines
+    type_query(window, "line-5")
+    H.wait(function()
+      -- a completed query replaces the drawn result list
+      return window.lines ~= previous_lines
+    end, 3000, "refiltered results")
+
+    local names = vim.tbl_map(function(l)
+      return l.line
+    end, window.lines)
+    table.sort(names)
+    H.eq({ "line-1", "line-2", "line-3", "line-4", "line-5" }, names)
+    H.ok(
+      sylph.filter_feed_batches - batches_before >= 3,
+      "the refilter was split into several batches"
+    )
+  end)
+
   H.it("only the newest query is delivered", function()
     local window = open_with_rust_filter()
     wait_for_results(window)

@@ -59,8 +59,12 @@ local matcher = filterer.threaded_matcher(notifier and notifier.write_fd or nil)
 -- Diagnostics: "pipe" when completions are pushed to us, "timer" when they are
 -- polled for (only when the pipe could not be created).
 sylph.filter_transport = notifier and "pipe" or "timer"
+-- Diagnostics: how many batches of candidate lines have been handed to the
+-- matcher (see config.filter_feed_batch).
+sylph.filter_feed_batches = 0
 
 local POLL_INTERVAL_MS = 10
+local DEFAULT_FEED_BATCH = 1500
 local poll_timer = uv.new_timer()
 local active_poll -- the poll that owns result delivery right now
 
@@ -155,14 +159,74 @@ local function handler(window, query, callback)
   -- Every command below is tagged with this query's id: the worker drops
   -- commands belonging to a query that has been superseded, so a late provider
   -- cannot feed lines into (or finish) a newer query.
-  local self = { lines = {}, command_num = command_num, closed = false }
+  local self = {
+    lines = {},
+    command_num = command_num,
+    callback = callback,
+    closed = false,
+    -- candidate lines not yet converted to rust values, and how far we got
+    queue = {},
+    head = 1,
+  }
+
+  local function batch_size()
+    return math.max(tonumber(sylph.config.filter_feed_batch) or DEFAULT_FEED_BATCH, 1)
+  end
+
+  -- Converts queued lines to rust values in bounded batches, handing the main
+  -- loop back in between. A refilter of 10^5 stored lines would otherwise be
+  -- one long synchronous conversion that blocks input.
+  local function pump(state)
+    if state.closed or state.done_sent then
+      return
+    end
+
+    if state.head <= #state.queue then
+      local limit = math.min(state.head + batch_size() - 1, #state.queue)
+      local batch = {}
+      for i = state.head, limit do
+        batch[#batch + 1] = state.queue[i]
+      end
+      state.head = limit + 1
+      matcher:feed(state.command_num, batch)
+      sylph.filter_feed_batches = sylph.filter_feed_batches + 1
+
+      if state.head <= #state.queue then
+        -- more to do: let input, redraws and other plugins run first
+        vim.schedule(function()
+          pump(state)
+        end)
+        return
+      end
+      state.queue = {}
+      state.head = 1
+    end
+
+    -- done is only sent once every line has reached the matcher, otherwise the
+    -- result would be computed from a partial input
+    if state.done_requested then
+      state.done_sent = true
+      matcher:done(state.command_num)
+
+      local poll = {
+        command_num = state.command_num,
+        callback = state.callback,
+        lines = state.lines,
+      }
+      state.poll = poll
+      start_poll(poll)
+    end
+  end
 
   function self.feed(_, lines)
     if self.closed or self.done_requested then
       return
     end
     vim.list_extend(self.lines, lines)
-    matcher:feed(command_num, lines)
+    for _, line in ipairs(lines) do
+      self.queue[#self.queue + 1] = line
+    end
+    pump(self)
   end
 
   function self.done()
@@ -170,11 +234,7 @@ local function handler(window, query, callback)
       return
     end
     self.done_requested = true
-    matcher:done(command_num)
-
-    local poll = { command_num = command_num, callback = callback, lines = self.lines }
-    self.poll = poll
-    start_poll(poll)
+    pump(self)
   end
 
   function self.exit()

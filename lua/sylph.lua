@@ -2,7 +2,14 @@ sylph = {} -- not local so we can all into this module from viml callbacks
 
 sylph.download = require("download")
 sylph.timer = require("timer")
-sylph.config = { num_lines = 10, debug = false, margin_side = 10 }
+sylph.config = {
+  num_lines = 10,
+  debug = false,
+  margin_side = 10,
+  -- how many candidate lines are handed to the rust matcher per main loop
+  -- iteration; larger values converge faster but block the ui for longer
+  filter_feed_batch = 1500,
+}
 
 --------------------------------
 -- Globals
