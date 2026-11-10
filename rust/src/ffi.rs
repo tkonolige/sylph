@@ -34,10 +34,51 @@ enum Command {
     },
 }
 
-/// Hands a result to the lua side. The receiver may be gone when the plugin is
-/// shutting down, in which case there is nothing left to do.
-fn publish(result_send: &Sender<(usize, Result<Vec<Match>>)>, id: usize, result: Result<Vec<Match>>) {
-    let _ = result_send.send((id, result));
+/// Wakes the lua side by writing one byte to the notification pipe. The
+/// descriptor belongs to the lua side; this only ever borrows it, and a failed
+/// write is not an error:
+///
+/// - a full pipe is already readable, so a wakeup is pending anyway;
+/// - a closed pipe means nobody is waiting for results anymore.
+#[cfg(unix)]
+fn notify(fd: i32) {
+    use std::io::Write;
+    use std::os::unix::io::FromRawFd;
+
+    if fd < 0 {
+        return;
+    }
+    // ManuallyDrop: closing the file would close a descriptor we do not own.
+    let mut file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let _ = file.write_all(b"\x01");
+}
+
+#[cfg(not(unix))]
+fn notify(_fd: i32) {}
+
+/// Wakes the lua side when the worker goes away (shutdown or panic), so a
+/// pending query cannot wait forever for a result that will never arrive.
+struct NotifyOnDrop(i32);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        notify(self.0);
+    }
+}
+
+/// Hands results to the lua side on the main loop.
+struct Publisher {
+    result_send: Sender<(usize, Result<Vec<Match>>)>,
+    notify_fd: i32,
+}
+
+impl Publisher {
+    /// Publishes a result. The receiver may be gone when the plugin is shutting
+    /// down, in which case there is nothing left to do.
+    fn publish(&self, id: usize, result: Result<Vec<Match>>) {
+        let _ = self.result_send.send((id, result));
+        notify(self.notify_fd);
+    }
 }
 
 /// Runs one query to completion on the worker thread.
@@ -53,7 +94,7 @@ fn publish(result_send: &Sender<(usize, Result<Vec<Match>>)>, id: usize, result:
 fn run_query(
     matcher: &mut Matcher,
     command_recv: &Receiver<Command>,
-    result_send: &Sender<(usize, Result<Vec<Match>>)>,
+    publisher: &Publisher,
     query: String,
     context: String,
     num_results: usize,
@@ -66,7 +107,7 @@ fn run_query(
         // matcher has caught up with the input, not that the query is finished:
         // the query is only complete once the Done command arrives.
         if let Err(err) = inc_matcher.process(10000) {
-            publish(result_send, id, Err(err));
+            publisher.publish(id, Err(err));
             return None;
         }
 
@@ -89,11 +130,11 @@ fn run_query(
                     loop {
                         match inc_matcher.process(10000) {
                             Err(err) => {
-                                publish(result_send, id, Err(err));
+                                publisher.publish(id, Err(err));
                                 return None;
                             }
                             Ok(Progress::Done(results)) => {
-                                publish(result_send, id, Ok(results));
+                                publisher.publish(id, Ok(results));
                                 return None;
                             }
                             Ok(Progress::Working) => {}
@@ -129,15 +170,22 @@ pub struct ThreadedMatcher {
 }
 
 impl ThreadedMatcher {
-    fn new() -> Self {
+    /// `notify_fd` is the write end of a pipe owned by the lua side (or -1).
+    fn new(notify_fd: i32) -> Self {
         let (command_send, command_recv) = unbounded();
         let (result_send, result_recv) = unbounded::<(usize, Result<Vec<Match>>)>();
         thread::spawn(move || {
+            let publisher = Publisher {
+                result_send,
+                notify_fd,
+            };
+            let _wake_on_exit = NotifyOnDrop(notify_fd);
+
             let mut matcher = match Matcher::new() {
                 Ok(matcher) => matcher,
                 Err(err) => {
                     eprintln!("{}", err);
-                    publish(&result_send, 0, Err(err));
+                    publisher.publish(0, Err(err));
                     return;
                 }
             };
@@ -163,7 +211,7 @@ impl ThreadedMatcher {
                         requeue = run_query(
                             &mut matcher,
                             &command_recv,
-                            &result_send,
+                            &publisher,
                             query,
                             context,
                             num_results,
@@ -321,8 +369,8 @@ impl UserData for ThreadedMatcher {
     }
 }
 
-fn threaded_matcher(_: &Lua, _: ()) -> LuaResult<ThreadedMatcher> {
-    Ok(ThreadedMatcher::new())
+fn threaded_matcher(_: &Lua, notify_fd: Option<i32>) -> LuaResult<ThreadedMatcher> {
+    Ok(ThreadedMatcher::new(notify_fd.unwrap_or(-1)))
 }
 
 #[lua_module]

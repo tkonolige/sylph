@@ -40,6 +40,13 @@ local function wait_for_results(window)
   end, 3000, "initial results")
 end
 
+H.describe("filter transport", function()
+  H.it("pushes completions through the notification pipe", function()
+    local sylph = H.sylph()
+    H.eq("pipe", sylph.filter_transport, "results are pushed instead of polled")
+  end)
+end)
+
 H.describe("rust filter", function()
   H.it("returns all fed lines for an empty query", function()
     local window = open_with_rust_filter()

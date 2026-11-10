@@ -24,20 +24,49 @@ end
 
 local filterer = package.loadlib(filter_library(), "luaopen_filter")()
 
--- create matcher object
-local matcher = filterer.threaded_matcher()
+-- The matcher finishes queries on its own thread. It must not call into lua (or
+-- neovim) from there, so it writes a single byte to this pipe instead; we watch
+-- the read end with libuv and only touch neovim state on the main loop.
+--
+-- Both ends are non-blocking: a blocking write end would eventually stall the
+-- worker when the pipe fills up.
+local function create_notifier()
+  local ok, fds = pcall(uv.pipe, { nonblock = true }, { nonblock = true })
+  if not ok or type(fds) ~= "table" or fds.read == nil or fds.write == nil then
+    return nil
+  end
+  local pipe = uv.new_pipe()
+  local opened = pcall(function()
+    pipe:open(fds.read)
+  end)
+  if not opened then
+    pcall(function()
+      pipe:close()
+    end)
+    return nil
+  end
+  -- The write end stays open for the lifetime of the process: rust borrows it
+  -- and must never close it (a closed descriptor could be reused for something
+  -- else while the worker still writes to it).
+  return { pipe = pipe, write_fd = fds.write }
+end
 
--- The matcher processes queries on its own thread and only exposes a
--- non-blocking get_result(), so completed queries are picked up by polling.
--- A single timer is reused for every query (and every filter instance)
--- instead of allocating one uv timer per query.
+local notifier = create_notifier()
+
+-- create matcher object
+local matcher = filterer.threaded_matcher(notifier and notifier.write_fd or nil)
+
+-- Diagnostics: "pipe" when completions are pushed to us, "timer" when they are
+-- polled for (only when the pipe could not be created).
+sylph.filter_transport = notifier and "pipe" or "timer"
+
 local POLL_INTERVAL_MS = 10
 local poll_timer = uv.new_timer()
-local active_poll -- the poll owning the timer right now
+local active_poll -- the poll that owns result delivery right now
 
 local function stop_poll(poll)
   if active_poll ~= poll then
-    -- a newer query has taken over the timer
+    -- a newer query has taken over
     return
   end
   active_poll = nil
@@ -58,6 +87,58 @@ local function deliver(poll, res)
     end
   end
   poll.callback(matched_lines)
+end
+
+-- Takes whatever the matcher has for the active query. Results are drained
+-- completely: one notification byte can cover several published results, and a
+-- full pipe coalesces further notifications.
+local function check_poll(poll)
+  if active_poll ~= poll then
+    return
+  end
+  local res, err = matcher:get_result(poll.command_num)
+  if err ~= nil then
+    stop_poll(poll)
+    -- "expired command" only means the result belonged to a newer query, which
+    -- is the normal supersede path. Anything else (e.g. a dead worker) is a
+    -- real error.
+    if not tostring(err):find("expired command", 1, true) then
+      sylph.print_err(err)
+    end
+    return
+  end
+  if res == nil then
+    return -- not finished yet
+  end
+  stop_poll(poll)
+  deliver(poll, res)
+end
+
+-- Runs on the main loop, either scheduled from the pipe reader or from the
+-- fallback timer.
+local function drain()
+  if active_poll ~= nil then
+    check_poll(active_poll)
+  end
+end
+
+if notifier ~= nil then
+  notifier.pipe:read_start(function(err)
+    if err ~= nil then
+      return
+    end
+    -- libuv callback: hop to the main loop before doing anything else
+    vim.schedule(drain)
+  end)
+end
+
+local function start_poll(poll)
+  active_poll = poll
+  if notifier == nil then
+    poll_timer:start(POLL_INTERVAL_MS, POLL_INTERVAL_MS, vim.schedule_wrap(drain))
+  end
+  -- a result that is already available should not wait for a wakeup
+  vim.schedule(drain)
 end
 
 local function noop_matcher()
@@ -93,26 +174,7 @@ local function handler(window, query, callback)
 
     local poll = { command_num = command_num, callback = callback, lines = self.lines }
     self.poll = poll
-    active_poll = poll
-
-    -- schedule_wrap hands results back on the main loop, so filters never
-    -- call back into neovim from a libuv callback
-    poll_timer:start(POLL_INTERVAL_MS, POLL_INTERVAL_MS, vim.schedule_wrap(function()
-      if active_poll ~= poll then
-        return
-      end
-      local res, poll_err = matcher:get_result(poll.command_num)
-      if poll_err ~= nil then
-        -- e.g. the query was superseded by a newer one
-        stop_poll(poll)
-        return
-      end
-      if res == nil then
-        return -- still processing
-      end
-      stop_poll(poll)
-      deliver(poll, res)
-    end))
+    start_poll(poll)
   end
 
   function self.exit()
