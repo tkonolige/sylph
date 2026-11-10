@@ -93,6 +93,7 @@ H.describe("timer", function()
       timer.stop("work")
     end
     local before = vim.deepcopy(timer.times.work)
+    H.stub(_G, "print", function() end)
     timer.report()
     H.eq(before, timer.times.work)
   end)

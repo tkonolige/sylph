@@ -71,15 +71,26 @@ local function handler(window, query, callback)
     return noop_matcher()
   end
 
-  local self = { lines = {} }
+  -- Every command below is tagged with this query's id: the worker drops
+  -- commands belonging to a query that has been superseded, so a late provider
+  -- cannot feed lines into (or finish) a newer query.
+  local self = { lines = {}, command_num = command_num, closed = false }
 
   function self.feed(_, lines)
+    if self.closed or self.done_requested then
+      return
+    end
     vim.list_extend(self.lines, lines)
-    matcher:feed(lines)
+    matcher:feed(command_num, lines)
   end
 
   function self.done()
-    matcher:done()
+    if self.closed or self.done_requested then
+      return
+    end
+    self.done_requested = true
+    matcher:done(command_num)
+
     local poll = { command_num = command_num, callback = callback, lines = self.lines }
     self.poll = poll
     active_poll = poll
@@ -109,6 +120,12 @@ local function handler(window, query, callback)
       stop_poll(self.poll)
       self.poll = nil
     end
+    if self.closed then
+      return
+    end
+    self.closed = true
+    -- let the worker abandon the query instead of finishing it
+    matcher:cancel(command_num)
   end
 
   return self

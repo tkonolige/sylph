@@ -166,6 +166,10 @@ function sylph:init(provider_name, filter_name)
   -- later re-filtering.
   function window:run_provider()
     self:stop_running()
+    -- Providers signal completion asynchronously. A provider that has been
+    -- superseded must not overwrite the results the newest query stored.
+    self.provider_generation = (self.provider_generation or 0) + 1
+    local generation = self.provider_generation
     sylph.timer.start("provider")
     local matcher = self.filter.handler(self, self.query, function(matched_lines)
       self:lines_callback(matched_lines)
@@ -174,6 +178,9 @@ function sylph:init(provider_name, filter_name)
       matcher:exit()
     end
     self.provider_stop = self.provider.handler(self, self.query, matcher, function(lines)
+      if self.closing or generation ~= self.provider_generation then
+        return
+      end
       sylph.timer.stop("provider")
       sylph.timer.statistic("provider", "time/line", function(t)
         return t / #lines

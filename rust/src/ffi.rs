@@ -15,12 +15,109 @@ enum Command {
         num_results: usize,
         id: usize,
     },
-    // Pass more lines to a query
-    Feed(Vec<OwnedLine>),
+    // Pass more lines to a query. Carries the id of the query it belongs to:
+    // lines from a provider that has been superseded must not reach a newer
+    // query.
+    Feed {
+        id: usize,
+        lines: Vec<OwnedLine>,
+    },
     // Mark a given string as chosen, increases score for this string
     Update(String),
     // Finish this query, return results
-    Done,
+    Done {
+        id: usize,
+    },
+    // Abandon a query. Nothing is published for it.
+    Cancel {
+        id: usize,
+    },
+}
+
+/// Hands a result to the lua side. The receiver may be gone when the plugin is
+/// shutting down, in which case there is nothing left to do.
+fn publish(result_send: &Sender<(usize, Result<Vec<Match>>)>, id: usize, result: Result<Vec<Match>>) {
+    let _ = result_send.send((id, result));
+}
+
+/// Runs one query to completion on the worker thread.
+///
+/// Input is processed in bounded chunks so that new commands are picked up
+/// between them. Commands tagged with a different query id belong to a
+/// superseded provider and are dropped, which keeps a slow provider from
+/// feeding lines into a newer query.
+///
+/// Returns the command that should be handled by the outer loop because it
+/// abandons this query (a newer query, or an update); `None` means the query is
+/// finished, cancelled, or the lua side went away.
+fn run_query(
+    matcher: &mut Matcher,
+    command_recv: &Receiver<Command>,
+    result_send: &Sender<(usize, Result<Vec<Match>>)>,
+    query: String,
+    context: String,
+    num_results: usize,
+    id: usize,
+) -> Option<Command> {
+    let mut inc_matcher = matcher.incremental_match(query, context, num_results as u64);
+
+    loop {
+        // Keep up with the lines fed so far. Progress::Done only means the
+        // matcher has caught up with the input, not that the query is finished:
+        // the query is only complete once the Done command arrives.
+        if let Err(err) = inc_matcher.process(10000) {
+            publish(result_send, id, Err(err));
+            return None;
+        }
+
+        // Wait for the next command that concerns this query.
+        loop {
+            let cmd = match command_recv.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => return None,
+            };
+            match cmd {
+                c @ Command::Query { .. } => return Some(c),
+                c @ Command::Update(_) => return Some(c),
+                Command::Feed { id: feed_id, lines } if feed_id == id => {
+                    inc_matcher.feed_lines(lines);
+                    break; // more work, keep processing
+                }
+                Command::Done { id: done_id } if done_id == id => {
+                    // Finalize without blocking: keep processing while no
+                    // newer command is waiting.
+                    loop {
+                        match inc_matcher.process(10000) {
+                            Err(err) => {
+                                publish(result_send, id, Err(err));
+                                return None;
+                            }
+                            Ok(Progress::Done(results)) => {
+                                publish(result_send, id, Ok(results));
+                                return None;
+                            }
+                            Ok(Progress::Working) => {}
+                        }
+
+                        match command_recv.try_recv() {
+                            Ok(c @ Command::Query { .. }) => return Some(c),
+                            Ok(c @ Command::Update(_)) => return Some(c),
+                            Ok(Command::Cancel { id: cancel_id }) if cancel_id == id => {
+                                return None
+                            }
+                            // Includes a Feed for this query: providers must not
+                            // feed after done, so it is dropped.
+                            Ok(_) => {}
+                            Err(TryRecvError::Empty) => {}
+                            Err(TryRecvError::Disconnected) => return None,
+                        }
+                    }
+                }
+                Command::Cancel { id: cancel_id } if cancel_id == id => return None,
+                _ => {} // command for a superseded query
+            }
+        }
+    }
 }
 
 /// Object holding a matcher running in a separate thread
@@ -40,16 +137,21 @@ impl ThreadedMatcher {
                 Ok(matcher) => matcher,
                 Err(err) => {
                     eprintln!("{}", err);
-                    result_send.send((0, Err(err))).unwrap();
+                    publish(&result_send, 0, Err(err));
                     return;
                 }
             };
-            let mut next_cmd = Some(command_recv.recv().unwrap());
+
+            // Commands that abandon the active query are re-dispatched here.
+            let mut requeue: Option<Command> = None;
             loop {
-                let cmd = if next_cmd.is_none() {
-                    command_recv.recv().unwrap()
-                } else {
-                    next_cmd.take().unwrap()
+                let cmd = match requeue.take() {
+                    Some(cmd) => cmd,
+                    None => match command_recv.recv() {
+                        Ok(cmd) => cmd,
+                        // the lua side dropped the matcher
+                        Err(_) => return,
+                    },
                 };
                 match cmd {
                     Command::Query {
@@ -58,53 +160,20 @@ impl ThreadedMatcher {
                         num_results,
                         id,
                     } => {
-                        let mut inc_matcher =
-                            matcher.incremental_match(query, context, num_results as u64);
-                        // Process input in chunks, while checking for new commands. Stop
-                        // working if a new command is received.
-                        loop {
-                            if let Err(err) = inc_matcher.process(10000) {
-                                result_send.send((id, Err(err))).unwrap();
-                                break;
-                            }
-
-                            match command_recv.recv().unwrap() {
-                                // Any update or query command starts a new set of processing
-                                a @ (Command::Query { .. } | Command::Update { .. }) => {
-                                    next_cmd = Some(a);
-                                    break;
-                                }
-                                Command::Feed(lines) => inc_matcher.feed_lines(lines),
-                                Command::Done => {
-                                    let mut progress = Progress::Working;
-                                    while command_recv.len() == 0 && progress == Progress::Working {
-                                        match inc_matcher.process(10000) {
-                                            Err(err) => {
-                                                result_send.send((id, Err(err))).unwrap();
-                                                break;
-                                            }
-                                            Ok(p) => {
-                                                progress = p;
-                                            }
-                                        }
-                                    }
-                                    if let Progress::Done(results) = progress {
-                                        result_send.send((id, Ok(results))).unwrap();
-                                    }
-                                    // Always break because we have already finished or a new
-                                    // command is received.
-                                    break;
-                                }
-                            }
-                        }
+                        requeue = run_query(
+                            &mut matcher,
+                            &command_recv,
+                            &result_send,
+                            query,
+                            context,
+                            num_results,
+                            id,
+                        );
                     }
-                    Command::Feed(_) => result_send
-                        .send((0, Err(anyhow!("Initialize query before feeding lines"))))
-                        .unwrap(),
-                    Command::Done => result_send
-                        .send((0, Err(anyhow!("Initialize query before sending done"))))
-                        .unwrap(),
                     Command::Update(path) => matcher.update(&path),
+                    // no active query: a superseded provider feeding or
+                    // finishing late
+                    Command::Feed { .. } | Command::Done { .. } | Command::Cancel { .. } => {}
                 }
             }
         });
@@ -118,53 +187,56 @@ impl ThreadedMatcher {
 
     fn query<L: Line>(&mut self, query: &str, context: &str, num_results: usize) -> usize {
         self.command_num += 1;
-        self.command_ch
-            .send(Command::Query {
-                query: query.to_string(),
-                context: context.to_string(),
-                num_results,
-                id: self.command_num,
-            })
-            .unwrap();
+        let _ = self.command_ch.send(Command::Query {
+            query: query.to_string(),
+            context: context.to_string(),
+            num_results,
+            id: self.command_num,
+        });
         self.command_num
     }
 
-    fn feed<L: Line>(&mut self, lines: &[L]) {
-        self.command_ch
-            .send(Command::Feed(
-                lines
-                    .iter()
-                    .map(|l| OwnedLine {
-                        path: l.path().to_string(),
-                        line: l.line().to_string(),
-                    })
-                    .collect(),
-            ))
-            .unwrap();
+    fn feed<L: Line>(&mut self, id: usize, lines: &[L]) {
+        let _ = self.command_ch.send(Command::Feed {
+            id,
+            lines: lines
+                .iter()
+                .map(|l| OwnedLine {
+                    path: l.path().to_string(),
+                    line: l.line().to_string(),
+                })
+                .collect(),
+        });
     }
 
-    fn done(&mut self) {
-        self.command_ch.send(Command::Done).unwrap();
+    fn done(&mut self, id: usize) {
+        let _ = self.command_ch.send(Command::Done { id });
+    }
+
+    fn cancel(&mut self, id: usize) {
+        let _ = self.command_ch.send(Command::Cancel { id });
     }
 
     fn get_result(&mut self, command_num: usize) -> Option<Result<Vec<Match>>> {
-        if self.alread_recvd.contains_key(&command_num) {
-            return self.alread_recvd.remove(&command_num);
+        if let Some(result) = self.alread_recvd.remove(&command_num) {
+            return Some(result);
         }
-        // Tell the matcher that we are done
-        match self.result_ch.try_recv() {
-            Ok((id, result)) => match id {
-                0 => Some(result),
-                i if i < command_num => self.get_result(command_num),
-                i if i == command_num => Some(result),
-                i if i > command_num => {
-                    self.alread_recvd.insert(i, result);
-                    Some(Err(anyhow!("expired command")))
+        loop {
+            match self.result_ch.try_recv() {
+                Ok((0, result)) => return Some(result),
+                Ok((id, result)) if id == command_num => return Some(result),
+                // results of superseded queries are of no interest
+                Ok((id, _)) if id < command_num => {}
+                Ok((id, result)) => {
+                    // keep it for the query that asked for it
+                    self.alread_recvd.insert(id, result);
+                    return Some(Err(anyhow!("expired command")));
                 }
-                _ => unreachable!(),
-            },
-            Err(TryRecvError::Disconnected) => Some(Err(anyhow!("Processing thread has died"))),
-            _ => None,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    return Some(Err(anyhow!("Processing thread has died")))
+                }
+            }
         }
     }
 
@@ -220,12 +292,17 @@ impl UserData for ThreadedMatcher {
             let command_num = this.query::<OwnedLine>(&query, &context, num_results);
             Ok(command_num)
         });
-        methods.add_method_mut("feed", |_, this, lines: Vec<OwnedLine>| {
-            this.feed(&lines);
+        methods.add_method_mut("feed", |_, this, vals: (usize, Vec<OwnedLine>)| {
+            let (id, lines) = vals;
+            this.feed::<OwnedLine>(id, &lines);
             Ok(())
         });
-        methods.add_method_mut("done", |_, this, _: ()| {
-            this.done();
+        methods.add_method_mut("done", |_, this, id: usize| {
+            this.done(id);
+            Ok(())
+        });
+        methods.add_method_mut("cancel", |_, this, id: usize| {
+            this.cancel(id);
             Ok(())
         });
         methods.add_method_mut("get_result", |lua, this, vals| {
