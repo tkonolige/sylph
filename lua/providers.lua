@@ -93,6 +93,19 @@ function sylph:process(process_name, args, postprocess)
     local pending = {} -- postprocessed lines not yet fed to the matcher
     local cancelled = false
     local exited = false
+    local completed = false
+    local exit_code
+
+    -- Raw output waiting to be split into lines. libuv may hand several reads
+    -- to the stdout callback in a single event loop iteration, so parsing the
+    -- output there would block the loop for as long as the command keeps the
+    -- pipe busy. On a large repository that is a visible stall when a provider
+    -- first runs. Reads only enqueue their data; one chunk is parsed and fed
+    -- per event loop turn below.
+    local queue = {}
+    local queue_head = 1
+    local queue_tail = 0
+    local scheduled = false
 
     local function feed()
       if #pending > 0 then
@@ -109,17 +122,69 @@ function sylph:process(process_name, args, postprocess)
       end
     end)
 
+    local function finish()
+      if cancelled or completed then
+        return
+      end
+      completed = true
+      flush()
+      feed()
+      if exit_code ~= 0 then
+        sylph.print_err("Command %s exited with code %s", process_name, exit_code)
+        return
+      end
+      matcher:done()
+      finished(lines)
+    end
+
+    local step
+    local function schedule()
+      if scheduled or cancelled then
+        return
+      end
+      scheduled = true
+      -- vim.schedule() is not enough: neovim drains its fast event queue in
+      -- one go, so chained callbacks would still block input and redraws.
+      vim.defer_fn(step, 0)
+    end
+
+    step = function()
+      scheduled = false
+      if cancelled or completed then
+        queue, queue_head, queue_tail = {}, 1, 0
+        return
+      end
+
+      if queue_head <= queue_tail then
+        local data = queue[queue_head]
+        queue[queue_head] = nil
+        queue_head = queue_head + 1
+        push(data)
+        feed()
+        if queue_head > queue_tail then
+          queue, queue_head, queue_tail = {}, 1, 0
+        end
+      end
+
+      if queue_head <= queue_tail then
+        schedule()
+      elseif exited then
+        finish()
+      end
+    end
+
     local cmd = vim.list_extend({ process_name }, args)
     cmd[#cmd + 1] = query
 
     local ok, proc = pcall(vim.system, cmd, {
       text = true,
       stdout = function(_, data)
-        if data == nil then
+        if data == nil or cancelled or completed then
           return
         end
-        push(data)
-        feed()
+        queue_tail = queue_tail + 1
+        queue[queue_tail] = data
+        schedule()
       end,
       stderr = function(_, data)
         if data ~= nil and data ~= "" then
@@ -131,14 +196,14 @@ function sylph:process(process_name, args, postprocess)
         return
       end
       exited = true
-      flush()
-      feed()
-      if res.code ~= 0 then
-        sylph.print_err("Command %s exited with code %s", process_name, res.code)
-        return
+      exit_code = res.code
+      -- Finish only once every queued chunk has been parsed, otherwise the
+      -- results (and the store used for later refilters) would miss lines.
+      if scheduled or queue_head <= queue_tail then
+        schedule()
+      else
+        finish()
       end
-      matcher:done()
-      finished(lines)
     end)
 
     if not ok then
@@ -155,6 +220,7 @@ function sylph:process(process_name, args, postprocess)
         return
       end
       cancelled = true
+      queue, queue_head, queue_tail = {}, 1, 0
       pcall(function()
         proc:kill("sigterm")
       end)

@@ -192,10 +192,15 @@ local function handler(window, query, callback)
       sylph.filter_feed_batches = sylph.filter_feed_batches + 1
 
       if state.head <= #state.queue then
-        -- more to do: let input, redraws and other plugins run first
-        vim.schedule(function()
+        -- More to do. Hand control back to the event loop between batches:
+        -- vim.schedule() only appends to neovim's fast event queue, which is
+        -- drained in one go, so chaining scheduled callbacks would still keep
+        -- timers, redraws and input waiting until every line was converted
+        -- (noticeable on the first run in a large repository). A zero-delay
+        -- timer returns to libuv and lets those run first.
+        vim.defer_fn(function()
           pump(state)
-        end)
+        end, 0)
         return
       end
       state.queue = {}
