@@ -7,25 +7,17 @@ env:
 
 jobs:
   build:
-
     runs-on: ubuntu-latest
-
     steps:
-    - uses: actions/checkout@v2
-    - name: Install latest nightly
-      uses: actions-rs/toolchain@v1
-      with:
-          toolchain: nightly
-          override: true
-    - name: Deps
-      run: sudo apt-get install libluajit-5.1-dev
-    - name: Build
-      uses: actions-rs/cargo@v1
-      with:
-        command: build
-        args: --manifest-path rust/Cargo.toml
-    - name: Run tests
-      uses: actions-rs/cargo@v1
-      with:
-        command: test
-        args: --manifest-path rust/Cargo.toml
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install LuaJIT
+        run: sudo apt-get update && sudo apt-get install -y libluajit-5.1-dev
+
+      - name: Build
+        run: cargo build --manifest-path rust/Cargo.toml
+
+      - name: Run tests
+        run: cargo test --manifest-path rust/Cargo.toml
